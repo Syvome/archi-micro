@@ -1,3 +1,5 @@
+TRAVAIL FAIT PAR CLOVIS HUGOT ING3 IA
+
 # Task Service API (Rust + Axum + SQLite)
 
 Service REST autonome de gestion de tâches développé en Rust avec **Axum**, **SQLite (`sqlx`)**, validation et erreurs uniformes selon la **RFC 9457 (`application/problem+json`)**, et documentation **OpenAPI / Swagger UI (`utoipa`)**.
