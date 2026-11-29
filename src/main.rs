@@ -1,6 +1,7 @@
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, patch},
     Json, Router,
 };
@@ -10,17 +11,42 @@ use sqlx::{FromRow, SqlitePool};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
 
+/// Données envoyées par le client pour créer une nouvelle tâche.
 #[derive(Deserialize, ToSchema)]
+#[schema(title = "TaskCreatePayload")]
 struct TaskCreate {
+    /// Titre court et clair de la tâche à réaliser.
+    #[schema(example = "Réviser les requêtes SQL avec sqlx", min_length = 1, max_length = 200)]
     title: String,
+
+    /// Indique si la tâche est déjà terminée à la création (false par défaut).
     #[serde(default)]
+    #[schema(default = false, example = false)]
+    done: bool,
+}
+/// Nouvel état de la tâche à appliquer.
+#[derive(Deserialize, ToSchema)]
+#[schema(title = "TaskStatusUpdate")]
+struct TaskStatusUpdate {
+    /// Nouvel état de la tâche (true = terminée, false = en cours).
+    #[schema(example = true)]
     done: bool,
 }
 
+/// Représentation complète d'une tâche stockée en base de données.
 #[derive(Serialize, Clone, ToSchema, FromRow)]
+#[schema(title = "Task")]
 struct Task {
+    /// Identifiant unique généré automatiquement par la base de données.
+    #[schema(example = 1, read_only = true)]
     id: i64,
+
+    /// Intitulé de la tâche.
+    #[schema(example = "Installer Rust et Cargo")]
     title: String,
+
+    /// État d'avancement de la tâche (true = terminée, false = en cours).
+    #[schema(example = true)]
     done: bool,
 }
 
@@ -46,11 +72,71 @@ struct AppState {
         list_tasks,
         create_task,
         toggle_task,
-        delete_task
+        delete_task,
+        change_task_status
     ),
-    components(schemas(TaskCreate, Task))
+    components(schemas(TaskCreate, TaskStatusUpdate, Task, ProblemDetails))
 )]
 struct ApiDoc;
+/// Format d'erreur standardisé selon la RFC 9457 (Problem Details).
+#[derive(Serialize, ToSchema)]
+#[schema(title = "ProblemDetails")]
+struct ProblemDetails {
+    #[schema(example = "https://example.invalid/problems/task-not-found")]
+    r#type: String,
+    #[schema(example = "tache introuvable")]
+    title: String,
+    #[schema(example = 404)]
+    status: u16,
+    #[schema(example = "pas de tâche trouvée avec l'identifiant 42")]
+    detail: String,
+    #[schema(example = "/tasks/42")]
+    instance: String,
+}
+
+impl ProblemDetails {
+    fn not_found(instance: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            r#type: "https://example.invalid/problems/task-not-found".to_string(),
+            title: "Task Not Found".to_string(),
+            status: StatusCode::NOT_FOUND.as_u16(),
+            detail: detail.into(),
+            instance: instance.into(),
+        }
+    }
+    fn unprocessable(instance: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            r#type: "https://example.invalid/problems/validation-error".to_string(),
+            title: "Unprocessable Content".to_string(),
+            status: StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+            detail: detail.into(),
+            instance: instance.into(),
+        }
+    }
+
+    fn internal_error(instance: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            r#type: "https://example.invalid/problems/internal-error".to_string(),
+            title: "Internal Server Error".to_string(),
+            status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+            detail: detail.into(),
+            instance: instance.into(),
+        }
+    }
+}
+
+impl IntoResponse for ProblemDetails {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = Json(self);
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/problem+json")],
+            body,
+        )
+            .into_response()
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -83,6 +169,7 @@ async fn main() {
         .route("/", get(root))
         .route("/tasks", get(list_tasks).post(create_task))
         .route("/tasks/:id", patch(toggle_task).delete(delete_task))
+        .route("/tasks/:id/status", patch(change_task_status))
         .with_state(state);
 
     let app = Router::new().merge(swagger).merge(task_routes);
@@ -103,17 +190,53 @@ async fn main() {
 async fn root() -> &'static str {
     "Task API (Rust + SQLite) is running"
 }
+#[utoipa::path(
+    patch,
+    path = "/tasks/{id}/status",
+    params(("id" = i64, Path, description = "Identifiant de la tâche")),
+    request_body = TaskStatusUpdate,
+    responses(
+        (status = 200, description = "Statut de la tâche mis à jour", body = Task),
+        (status = 404, description = "Tâche introuvable", body = ProblemDetails)
+    )
+)]
+async fn change_task_status(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(payload): Json<TaskStatusUpdate>,
+) -> Result<Json<Task>, ProblemDetails> {
+    let instance = format!("/tasks/{id}/status");
+    let task = sqlx::query_as::<_, Task>(
+        "UPDATE tasks SET done = ?1 WHERE id = ?2 RETURNING id, title, done",
+    )
+    .bind(payload.done)
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| ProblemDetails::internal_error(&instance, "Database query failed"))?;
+
+   match task {
+        Some(t) => Ok(Json(t)),
+        None => Err(ProblemDetails::not_found(
+            &instance,
+            format!("No task found with id {id}"),
+        )),
+}
+}
 
 #[utoipa::path(
     get,
     path = "/tasks",
-    responses((status = 200, description = "Liste des tâches", body = [Task]))
+    responses(
+        (status = 200, description = "Liste des tâches", body = [Task]),
+        (status = 500, description = "Erreur interne", body = ProblemDetails)
+    )
 )]
-async fn list_tasks(State(state): State<AppState>) -> Result<Json<Vec<Task>>, StatusCode> {
+async fn list_tasks(State(state): State<AppState>) -> Result<Json<Vec<Task>>, ProblemDetails> {
     let tasks = sqlx::query_as::<_, Task>("SELECT id, title, done FROM tasks ORDER BY id")
         .fetch_all(&state.db)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| ProblemDetails::internal_error("/tasks", "Database query failed"))?;
 
     Ok(Json(tasks))
 }
@@ -122,20 +245,32 @@ async fn list_tasks(State(state): State<AppState>) -> Result<Json<Vec<Task>>, St
     post,
     path = "/tasks",
     request_body = TaskCreate,
-    responses((status = 201, description = "Tâche créée", body = Task))
+    responses(
+        (status = 201, description = "Tâche créée", body = Task),
+        (status = 422, description = "Données invalides", body = ProblemDetails),
+        (status = 500, description = "Erreur interne", body = ProblemDetails)
+    )
 )]
 async fn create_task(
     State(state): State<AppState>,
     Json(payload): Json<TaskCreate>,
-) -> Result<(StatusCode, Json<Task>), StatusCode> {
+) -> Result<(StatusCode, Json<Task>), ProblemDetails> {
+    let title = payload.title.trim();
+    if title.is_empty() {
+        return Err(ProblemDetails::unprocessable(
+            "/tasks",
+            "title must not be empty",
+        ));
+    }
+
     let task = sqlx::query_as::<_, Task>(
         "INSERT INTO tasks (title, done) VALUES (?1, ?2) RETURNING id, title, done",
     )
-    .bind(payload.title)
+    .bind(title)
     .bind(payload.done)
     .fetch_one(&state.db)
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|_| ProblemDetails::internal_error("/tasks", "Failed to insert task"))?;
 
     Ok((StatusCode::CREATED, Json(task)))
 }
@@ -149,14 +284,17 @@ async fn create_task(
     ),
     responses(
         (status = 200, description = "Tâche mise à jour", body = Task),
-        (status = 404, description = "Tâche introuvable")
+        (status = 404, description = "Tâche introuvable", body = ProblemDetails),
+        (status = 500, description = "Erreur interne", body = ProblemDetails)
     )
 )]
 async fn toggle_task(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(query): Query<DoneQuery>,
-) -> Result<Json<Task>, StatusCode> {
+) -> Result<Json<Task>, ProblemDetails> {
+    let instance = format!("/tasks/{id}");
+
     let task = sqlx::query_as::<_, Task>(
         "UPDATE tasks SET done = ?1 WHERE id = ?2 RETURNING id, title, done",
     )
@@ -164,11 +302,14 @@ async fn toggle_task(
     .bind(id)
     .fetch_optional(&state.db)
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|_| ProblemDetails::internal_error(&instance, "Database query failed"))?;
 
     match task {
         Some(t) => Ok(Json(t)),
-        None => Err(StatusCode::NOT_FOUND),
+        None => Err(ProblemDetails::not_found(
+            &instance,
+            format!("No task found with id {id}"),
+        )),
     }
 }
 
@@ -178,22 +319,28 @@ async fn toggle_task(
     params(("id" = i64, Path, description = "Identifiant de la tâche")),
     responses(
         (status = 204, description = "Tâche supprimée"),
-        (status = 404, description = "Tâche introuvable")
+        (status = 404, description = "Tâche introuvable", body = ProblemDetails),
+        (status = 500, description = "Erreur interne", body = ProblemDetails)
     )
 )]
 async fn delete_task(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, ProblemDetails> {
+    let instance = format!("/tasks/{id}");
+
     let result = sqlx::query("DELETE FROM tasks WHERE id = ?1")
         .bind(id)
         .execute(&state.db)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| ProblemDetails::internal_error(&instance, "Database query failed"))?;
 
     if result.rows_affected() > 0 {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(ProblemDetails::not_found(
+            &instance,
+            format!("No task found with id {id}"),
+        ))
     }
 }
