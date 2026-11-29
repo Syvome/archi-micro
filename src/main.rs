@@ -54,6 +54,20 @@ struct Task {
 struct DoneQuery {
     done: bool,
 }
+#[derive(Deserialize, IntoParams)]
+struct TaskQuery {
+    /// Filtrer par état d'avancement (true = terminées, false = en cours).
+    #[serde(default)]
+    done: Option<bool>,
+
+    /// Nombre maximum de tâches retournées (par défaut : 20, max : 100).
+    #[serde(default)]
+    limit: Option<i64>,
+
+    /// Nombre de tâches à ignorer avant de commencer la page (par défaut : 0).
+    #[serde(default)]
+    offset: Option<i64>,
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -65,17 +79,23 @@ struct AppState {
     info(
         title = "Task Service API",
         version = "0.2.0",
-        description = "API de gestion de tâches en Rust avec Axum, SQLite et Swagger UI"
+        description = "API REST de gestion de tâches en Rust avec Axum, SQLite, erreurs RFC 9457 et Swagger UI"
     ),
     paths(
         root,
         list_tasks,
+        get_task,
         create_task,
         toggle_task,
-        delete_task,
-        change_task_status
+        change_task_status,
+        delete_task
     ),
-    components(schemas(TaskCreate, TaskStatusUpdate, Task, ProblemDetails))
+    components(schemas(
+        TaskCreate,
+        TaskStatusUpdate,
+        Task,
+        ProblemDetails
+    ))
 )]
 struct ApiDoc;
 /// Format d'erreur standardisé selon la RFC 9457 (Problem Details).
@@ -140,13 +160,20 @@ impl IntoResponse for ProblemDetails {
 
 #[tokio::main]
 async fn main() {
+    // Configuration via variables d'environnement (avec valeurs par défaut)
+    let database_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://tasks.db?mode=rwc".to_string());
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8000);
+    let addr = format!("127.0.0.1:{port}");
     // Crée le fichier tasks.db s'il n'existe pas et ouvre un pool de connexions
-    let db = SqlitePoolOptions::new()
+   let db = SqlitePoolOptions::new()
         .max_connections(5)
-        .connect("sqlite://tasks.db?mode=rwc")
+        .connect(&database_url)
         .await
-        .expect("Impossible de se connecter à SQLite");
-
+        .expect("Impossible de se connecter à la base de données");
     // Crée la table tasks au démarrage si besoin
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS tasks (
@@ -162,24 +189,33 @@ async fn main() {
     let state = AppState { db };
 
     let swagger: Router<()> = SwaggerUi::new("/swagger-ui")
-        .url("/api-docs/openapi.json", ApiDoc::openapi())
-        .into();
+    .url("/api-docs/openapi.json", ApiDoc::openapi())
+    .into();
 
     let task_routes = Router::new()
-        .route("/", get(root))
-        .route("/tasks", get(list_tasks).post(create_task))
-        .route("/tasks/:id", patch(toggle_task).delete(delete_task))
-        .route("/tasks/:id/status", patch(change_task_status))
-        .with_state(state);
+    .route("/", get(root))
+    .route("/tasks", get(list_tasks).post(create_task))
+    .route("/tasks/:id", get(get_task).patch(toggle_task).delete(delete_task))
+    .route("/tasks/:id/status", patch(change_task_status))
+    .with_state(state);
+
+    let openapi_json = ApiDoc::openapi()
+        .to_pretty_json()
+        .expect("Impossible de sérialiser le contrat OpenAPI");
+    std::fs::write("openapi.json", openapi_json)
+        .expect("Impossible d'écrire openapi.json");
 
     let app = Router::new().merge(swagger).merge(task_routes);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8000")
-        .await
-        .unwrap();
 
-    println!("Serveur lancé sur http://127.0.0.1:8000");
-    println!("Swagger UI disponible sur http://127.0.0.1:8000/swagger-ui");
-    axum::serve(listener, app).await.unwrap();
+let listener = tokio::net::TcpListener::bind(&addr)
+    .await
+    .unwrap();
+
+println!("Serveur lancé sur http://{addr}");
+println!("Swagger UI disponible sur http://{addr}/swagger-ui");
+axum::serve(listener, app).await.unwrap();
+
+   
 }
 
 #[utoipa::path(
@@ -227,16 +263,56 @@ async fn change_task_status(
 #[utoipa::path(
     get,
     path = "/tasks",
+    params(TaskQuery),
     responses(
-        (status = 200, description = "Liste des tâches", body = [Task]),
+        (status = 200, description = "Liste des tâches (filtrée et paginée)", body = [Task]),
+        (status = 422, description = "Paramètres de pagination invalides", body = ProblemDetails),
         (status = 500, description = "Erreur interne", body = ProblemDetails)
     )
 )]
-async fn list_tasks(State(state): State<AppState>) -> Result<Json<Vec<Task>>, ProblemDetails> {
-    let tasks = sqlx::query_as::<_, Task>("SELECT id, title, done FROM tasks ORDER BY id")
-        .fetch_all(&state.db)
-        .await
-        .map_err(|_| ProblemDetails::internal_error("/tasks", "Database query failed"))?;
+async fn list_tasks(
+    State(state): State<AppState>,
+    Query(params): Query<TaskQuery>,
+) -> Result<Json<Vec<Task>>, ProblemDetails> {
+    let limit = params.limit.unwrap_or(20);
+    let offset = params.offset.unwrap_or(0);
+
+    if !(1..=100).contains(&limit) {
+        return Err(ProblemDetails::unprocessable(
+            "/tasks",
+            "limit must be between 1 and 100",
+        ));
+    }
+
+    if offset < 0 {
+        return Err(ProblemDetails::unprocessable(
+            "/tasks",
+            "offset must be greater than or equal to 0",
+        ));
+    }
+
+    let tasks = match params.done {
+        Some(done_filter) => {
+            sqlx::query_as::<_, Task>(
+                "SELECT id, title, done FROM tasks WHERE done = ?1 ORDER BY id ASC LIMIT ?2 OFFSET ?3",
+            )
+            .bind(done_filter)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+        }
+        None => {
+            sqlx::query_as::<_, Task>(
+                "SELECT id, title, done FROM tasks ORDER BY id ASC LIMIT ?1 OFFSET ?2",
+            )
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+        }
+    }
+    .map_err(|_| ProblemDetails::internal_error("/tasks", "Database query failed"))?;
 
     Ok(Json(tasks))
 }
@@ -246,7 +322,9 @@ async fn list_tasks(State(state): State<AppState>) -> Result<Json<Vec<Task>>, Pr
     path = "/tasks",
     request_body = TaskCreate,
     responses(
-        (status = 201, description = "Tâche créée", body = Task),
+        (status = 201, description = "Tâche créée", body = Task, headers(
+            ("Location" = String, description = "URI de la tâche créée")
+        )),
         (status = 422, description = "Données invalides", body = ProblemDetails),
         (status = 500, description = "Erreur interne", body = ProblemDetails)
     )
@@ -254,7 +332,7 @@ async fn list_tasks(State(state): State<AppState>) -> Result<Json<Vec<Task>>, Pr
 async fn create_task(
     State(state): State<AppState>,
     Json(payload): Json<TaskCreate>,
-) -> Result<(StatusCode, Json<Task>), ProblemDetails> {
+) -> Result<(StatusCode, [(header::HeaderName, String); 1], Json<Task>), ProblemDetails> {
     let title = payload.title.trim();
     if title.is_empty() {
         return Err(ProblemDetails::unprocessable(
@@ -272,7 +350,45 @@ async fn create_task(
     .await
     .map_err(|_| ProblemDetails::internal_error("/tasks", "Failed to insert task"))?;
 
-    Ok((StatusCode::CREATED, Json(task)))
+    let location = format!("/tasks/{}", task.id);
+
+    Ok((
+        StatusCode::CREATED,
+        [(header::LOCATION, location)],
+        Json(task),
+    ))
+}
+#[utoipa::path(
+    get,
+    path = "/tasks/{id}",
+    params(("id" = i64, Path, description = "Identifiant de la tâche")),
+    responses(
+        (status = 200, description = "Tâche trouvée", body = Task),
+        (status = 404, description = "Tâche introuvable", body = ProblemDetails),
+        (status = 500, description = "Erreur interne", body = ProblemDetails)
+    )
+)]
+async fn get_task(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Task>, ProblemDetails> {
+    let instance = format!("/tasks/{id}");
+
+    let task = sqlx::query_as::<_, Task>(
+        "SELECT id, title, done FROM tasks WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| ProblemDetails::internal_error(&instance, "Database query failed"))?;
+
+    match task {
+        Some(t) => Ok(Json(t)),
+        None => Err(ProblemDetails::not_found(
+            &instance,
+            format!("No task found with id {id}"),
+        )),
+    }
 }
 
 #[utoipa::path(
