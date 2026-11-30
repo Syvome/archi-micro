@@ -1,8 +1,11 @@
+mod auth;
+
+use auth::CurrentUser;
 use axum::{
     extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, patch},
+    routing::{get, patch,post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -72,6 +75,7 @@ struct TaskQuery {
 #[derive(Clone)]
 struct AppState {
     db: SqlitePool,
+    jwt_secret: String,
 }
 
 #[derive(OpenApi)]
@@ -143,6 +147,15 @@ impl ProblemDetails {
             instance: instance.into(),
         }
     }
+    fn unauthorized(instance: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            r#type: "https://example.invalid/problems/unauthorized".to_string(),
+            title: "Unauthorized".to_string(),
+            status: StatusCode::UNAUTHORIZED.as_u16(),
+            detail: detail.into(),
+            instance: instance.into(),
+        }
+    }
 }
 
 impl IntoResponse for ProblemDetails {
@@ -176,17 +189,21 @@ async fn main() {
         .expect("Impossible de se connecter à la base de données");
     // Crée la table tasks au démarrage si besoin
     sqlx::query(
-        "CREATE TABLE IF NOT EXISTS tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            done BOOLEAN NOT NULL DEFAULT 0
-        )",
-    )
-    .execute(&db)
-    .await
-    .expect("Impossible de créer la table tasks");
+    "CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        done BOOLEAN NOT NULL DEFAULT 0
+    )",
+)
+.execute(&db)
+.await
+.expect("Impossible de créer la table tasks");
 
-    let state = AppState { db };
+    let jwt_secret = std::env::var("JWT_SECRET")
+        .unwrap_or_else(|_| "dev-secret-change-me-in-prod".to_string());
+
+    let state = AppState { db, jwt_secret };
 
     let swagger: Router<()> = SwaggerUi::new("/swagger-ui")
     .url("/api-docs/openapi.json", ApiDoc::openapi())
@@ -197,6 +214,7 @@ async fn main() {
     .route("/tasks", get(list_tasks).post(create_task))
     .route("/tasks/:id", get(get_task).patch(toggle_task).delete(delete_task))
     .route("/tasks/:id/status", patch(change_task_status))
+    .route("/dev/token", post(dev_token))
     .with_state(state);
 
     let openapi_json = ApiDoc::openapi()
@@ -237,28 +255,31 @@ async fn root() -> &'static str {
     )
 )]
 async fn change_task_status(
+    user: CurrentUser,
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(payload): Json<TaskStatusUpdate>,
 ) -> Result<Json<Task>, ProblemDetails> {
     let instance = format!("/tasks/{id}/status");
     let task = sqlx::query_as::<_, Task>(
-        "UPDATE tasks SET done = ?1 WHERE id = ?2 RETURNING id, title, done",
+        "UPDATE tasks SET done = ?1 WHERE id = ?2 AND user_id = ?3 RETURNING id, title, done",
     )
     .bind(payload.done)
     .bind(id)
+    .bind(&user.user_id)
     .fetch_optional(&state.db)
     .await
     .map_err(|_| ProblemDetails::internal_error(&instance, "Database query failed"))?;
 
-   match task {
+    match task {
         Some(t) => Ok(Json(t)),
         None => Err(ProblemDetails::not_found(
             &instance,
             format!("No task found with id {id}"),
         )),
+    }
 }
-}
+
 
 #[utoipa::path(
     get,
@@ -271,6 +292,7 @@ async fn change_task_status(
     )
 )]
 async fn list_tasks(
+    user: CurrentUser,
     State(state): State<AppState>,
     Query(params): Query<TaskQuery>,
 ) -> Result<Json<Vec<Task>>, ProblemDetails> {
@@ -294,8 +316,9 @@ async fn list_tasks(
     let tasks = match params.done {
         Some(done_filter) => {
             sqlx::query_as::<_, Task>(
-                "SELECT id, title, done FROM tasks WHERE done = ?1 ORDER BY id ASC LIMIT ?2 OFFSET ?3",
+                "SELECT id, title, done FROM tasks WHERE user_id = ?1 AND done = ?2 ORDER BY id ASC LIMIT ?3 OFFSET ?4",
             )
+            .bind(&user.user_id)
             .bind(done_filter)
             .bind(limit)
             .bind(offset)
@@ -304,8 +327,9 @@ async fn list_tasks(
         }
         None => {
             sqlx::query_as::<_, Task>(
-                "SELECT id, title, done FROM tasks ORDER BY id ASC LIMIT ?1 OFFSET ?2",
+                "SELECT id, title, done FROM tasks WHERE user_id = ?1 ORDER BY id ASC LIMIT ?2 OFFSET ?3",
             )
+            .bind(&user.user_id)
             .bind(limit)
             .bind(offset)
             .fetch_all(&state.db)
@@ -330,6 +354,7 @@ async fn list_tasks(
     )
 )]
 async fn create_task(
+    user: CurrentUser,
     State(state): State<AppState>,
     Json(payload): Json<TaskCreate>,
 ) -> Result<(StatusCode, [(header::HeaderName, String); 1], Json<Task>), ProblemDetails> {
@@ -342,8 +367,9 @@ async fn create_task(
     }
 
     let task = sqlx::query_as::<_, Task>(
-        "INSERT INTO tasks (title, done) VALUES (?1, ?2) RETURNING id, title, done",
+        "INSERT INTO tasks (user_id, title, done) VALUES (?1, ?2, ?3) RETURNING id, title, done",
     )
+    .bind(&user.user_id)
     .bind(title)
     .bind(payload.done)
     .fetch_one(&state.db)
@@ -369,15 +395,17 @@ async fn create_task(
     )
 )]
 async fn get_task(
+    user: CurrentUser,
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<Task>, ProblemDetails> {
     let instance = format!("/tasks/{id}");
 
-    let task = sqlx::query_as::<_, Task>(
-        "SELECT id, title, done FROM tasks WHERE id = ?1",
+     let task =sqlx::query_as::<_, Task>(
+        "SELECT id, title, done FROM tasks WHERE id = ?1 AND user_id = ?2",
     )
     .bind(id)
+    .bind(user.user_id)
     .fetch_optional(&state.db)
     .await
     .map_err(|_| ProblemDetails::internal_error(&instance, "Database query failed"))?;
@@ -405,20 +433,23 @@ async fn get_task(
     )
 )]
 async fn toggle_task(
+    user: CurrentUser,
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Query(query): Query<DoneQuery>,
 ) -> Result<Json<Task>, ProblemDetails> {
     let instance = format!("/tasks/{id}");
 
-    let task = sqlx::query_as::<_, Task>(
-        "UPDATE tasks SET done = ?1 WHERE id = ?2 RETURNING id, title, done",
-    )
-    .bind(query.done)
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|_| ProblemDetails::internal_error(&instance, "Database query failed"))?;
+   // Exemple dans toggle_task
+let task = sqlx::query_as::<_, Task>(
+    "UPDATE tasks SET done = ?1 WHERE id = ?2 AND user_id = ?3 RETURNING id, title, done",
+)
+.bind(query.done)
+.bind(id)
+.bind(&user.user_id)
+.fetch_optional(&state.db)
+.await
+.map_err(|_| ProblemDetails::internal_error(&instance, "Database query failed"))?;
 
     match task {
         Some(t) => Ok(Json(t)),
@@ -440,23 +471,52 @@ async fn toggle_task(
     )
 )]
 async fn delete_task(
+    user: CurrentUser,
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ProblemDetails> {
     let instance = format!("/tasks/{id}");
 
-    let result = sqlx::query("DELETE FROM tasks WHERE id = ?1")
+    let result = sqlx::query("DELETE FROM tasks WHERE id = ?1 AND user_id = ?2")
         .bind(id)
+        .bind(&user.user_id)
         .execute(&state.db)
         .await
         .map_err(|_| ProblemDetails::internal_error(&instance, "Database query failed"))?;
 
-    if result.rows_affected() > 0 {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
+    if result.rows_affected() == 0 {
         Err(ProblemDetails::not_found(
             &instance,
             format!("No task found with id {id}"),
         ))
+    } else {
+        Ok(StatusCode::NO_CONTENT)
     }
+}
+
+#[derive(serde::Deserialize)]
+struct DevTokenRequest {
+    sub: Option<String>,
+    email: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct DevTokenResponse {
+    token: String,
+    token_type: &'static str,
+}
+
+#[cfg(debug_assertions)]
+async fn dev_token(
+    State(state): State<AppState>,
+    Json(payload): Json<DevTokenRequest>,
+) -> Result<Json<DevTokenResponse>, ProblemDetails> {
+    let sub = payload.sub.unwrap_or_else(|| "user-123".to_string());
+    let token = auth::issue_dev_token(&state.jwt_secret, sub, payload.email)
+        .map_err(|_| ProblemDetails::internal_error("/dev/token", "Failed to sign dev token"))?;
+
+    Ok(Json(DevTokenResponse {
+        token,
+        token_type: "Bearer",
+    }))
 }
